@@ -1,6 +1,7 @@
 import collections
 import csv
 import hashlib
+import hmac
 import io
 import json
 import re
@@ -19,6 +20,43 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+# ==================== LOGOWANIE UŻYTKOWNIKÓW ====================
+def require_login() -> None:
+    if st.session_state.get("authenticated"):
+        return
+
+    st.title("🔐 Logowanie · ParcelMatcher")
+    st.caption("Aplikacja jest chroniona. Zaloguj się na swoje konto, aby uzyskać dostęp.")
+
+    raw_users = st.secrets.get("users", {})
+    users = dict(raw_users) if hasattr(raw_users, "items") else {}
+
+    if not users:
+        st.warning(
+            "Brak skonfigurowanych użytkowników w `st.secrets` (`[users]`). "
+            "Dodaj konta w ustawieniach hostingu (lub w `.streamlit/secrets.toml`), aby włączyć logowanie."
+        )
+        st.stop()
+
+    with st.form("login_form"):
+        username = st.text_input("Login").strip()
+        password = st.text_input("Hasło", type="password")
+        submitted = st.form_submit_button("Zaloguj się", type="primary")
+
+    if submitted:
+        expected_password = str(users.get(username, ""))
+        if expected_password and hmac.compare_digest(password, expected_password):
+            st.session_state["authenticated"] = True
+            st.session_state["current_user"] = username
+            st.rerun()
+        else:
+            st.error("Nieprawidłowy login lub hasło.")
+
+    st.stop()
+
+
+require_login()
 
 # ==================== KONFIGURACJA I STAŁE ====================
 MAX_FILE_SIZE_MB = 25
@@ -105,17 +143,14 @@ def extract_codes(value) -> collections.Counter:
     text = clean_text(value)
     found: list[str] = []
 
-    # 1. Kody 12-14 cyfr (EAN-13, ISBN-13, GTIN-14, UPC-A)
     for m in re.finditer(r"(?<!\d)\d{12,14}(?!\d)", text):
         found.append(m.group(0))
 
-    # 2. Kandydaci na ISBN-10 (np. 0-306-40615-2, 83-7319-172-X, 837319172X)
     for m in re.finditer(r"(?<![0-9A-Za-z])(?:\d[\s-]?){9}[\dXx](?![0-9A-Za-z])", text):
         normalized = re.sub(r"[\s-]", "", m.group(0)).upper()
         if is_valid_isbn10(normalized):
             found.append(f"ISBN10:{normalized}")
 
-    # 3. Kody 8-cyfrowe (EAN-8)
     for m in re.finditer(r"(?<!\d)\d{8}(?!\d)", text):
         found.append(f"EAN8:{m.group(0)}")
 
@@ -125,7 +160,6 @@ def extract_codes(value) -> collections.Counter:
 def extract_name_tokens(value) -> collections.Counter:
     """Tokeny nazw produktów; usuwa kody kreskowe i typowe techniczne dopiski."""
     text = clean_text(value).lower()
-    # Usuwamy kody 8-14 cyfrowe oraz zapisane z myślnikami ISBN-10
     text = re.sub(r"(?<!\d)\d{8,14}(?!\d)", " ", text)
     text = re.sub(r"(?<![0-9a-z])(?:\d[\s-]?){9}[\dx](?![0-9a-z])", " ", text)
     tokens = re.findall(r"[a-ząćęłńóśźż]+|\d{2,7}", text)
@@ -265,16 +299,18 @@ def save_rule(source_description: str, target_description: str) -> None:
 
     src_codes = extract_codes(source_description)
     tgt_codes = extract_codes(target_description)
-    # Nie zapisujemy automatycznej reguły, jeśli oba opisy mają kody, ale całkowicie sprzeczne
     if src_codes and tgt_codes and not (src_codes & tgt_codes):
         return
 
     rules = load_rules()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    user = st.session_state.get("current_user", "unknown")
+
     for r in rules:
         if isinstance(r, dict) and r.get("source") == src_sig and r.get("target") == tgt_sig:
             r["uses"] = int(r.get("uses", 1)) + 1
             r["updated_at"] = now_str
+            r["updated_by"] = user
             _write_json_list(RULES_PATH, rules)
             return
 
@@ -286,6 +322,7 @@ def save_rule(source_description: str, target_description: str) -> None:
         "uses": 1,
         "created_at": now_str,
         "updated_at": now_str,
+        "created_by": user,
     })
     _write_json_list(RULES_PATH, rules)
 
@@ -317,6 +354,7 @@ def append_history_entry(file_name: str, sheet1: str, sheet2: str, results: list
     matched = total - counts["Brak dopasowania"]
     entry = {
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "user": st.session_state.get("current_user", "unknown"),
         "file_name": file_name,
         "sheet_inpost": sheet1,
         "sheet_system": sheet2,
@@ -397,7 +435,6 @@ def run_analysis(
             ta, tb = a["tokens"], b["tokens"]
             codes_conflict = bool(ca and cb and ca != cb)
 
-            # 1. Zapamiętana reguła (tylko gdy kody produktów nie są sprzeczne)
             if (
                 (a["signature"], b["signature"]) in saved_pairs
                 and a["signature"]
@@ -417,7 +454,6 @@ def run_analysis(
             code_score, code_common = similarity(ca, cb) if (ca and cb) else (0.0, 0)
             text_score, text_common = similarity(ta, tb) if (ta and tb) else (0.0, 0)
 
-            # 2. Oba opisy zawierają kody produktów (EAN-13 / EAN-8 / ISBN-13 / ISBN-10)
             if ca and cb:
                 total_diff = abs(sum(ca.values()) - sum(cb.values()))
                 if ca == cb:
@@ -426,20 +462,16 @@ def run_analysis(
                     exact = True
                     method = "kody produktów (100%)"
                 else:
-                    # Kody się różnią -> NIGDY nie przyznajemy 100% (exact=False)
                     exact = False
                     if code_score > 0:
-                        # Łączymy zgodność kodów z lekkim wsparciem nazw, ale blokujemy wynik poniżej 1.0
                         blended = max(code_score, 0.7 * code_score + 0.3 * text_score)
                         score = min(0.95, blended)
                         common = code_common
                         method = "kody produktów (częściowe)"
                     else:
-                        # Kody całkowicie rozbieżne — nawet przy identycznej nazwie nie dajemy wysokiego wyniku
                         score = min(0.65, text_score * 0.65)
                         common = text_common
                         method = "konflikt kodów"
-            # 3. Brak kodów w którymś z opisów -> dopasowanie po nazwach (bez fałszywego 100%)
             else:
                 exact = False
                 total_diff = abs(sum(ta.values()) - sum(tb.values()))
@@ -516,7 +548,6 @@ def run_analysis(
 
 # ==================== EKSPORT RAPORTÓW ====================
 def append_summary_sheet(wb, sheet1_name: str, sheet2_name: str, results: list[dict], meta: dict):
-    """Tworzy arkusz 'Raport podsumowujący' w skoroszycie Excel."""
     report_name = "Raport podsumowujący"
     if report_name in wb.sheetnames:
         del wb[report_name]
@@ -532,7 +563,10 @@ def append_summary_sheet(wb, sheet1_name: str, sheet2_name: str, results: list[d
 
     ws["A1"] = "RAPORT DOPASOWYWANIA PACZEK"
     ws["A1"].font = Font(color="1F4E78", bold=True, size=15)
-    ws["A2"] = f"Wygenerowano: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+    ws["A2"] = (
+        f"Wygenerowano: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | "
+        f"Użytkownik: {st.session_state.get('current_user', 'unknown')}"
+    )
     ws["A2"].font = Font(color="595959", italic=True, size=10)
 
     ws["A4"] = "1. PODSUMOWANIE OPERACJI"
@@ -744,7 +778,15 @@ def build_csv_report(results: list[dict]) -> bytes:
 # ==================== PANEL BOCZNY (SIDEBAR) ====================
 with st.sidebar:
     st.header("📦 ParcelMatcher")
-    st.caption("Bezpieczne parowanie paczek InPost ↔ System")
+    st.caption(f"Użytkownik: **{st.session_state.get('current_user', 'unknown')}**")
+    if st.button("🚪 Wyloguj", use_container_width=True):
+        st.session_state["authenticated"] = False
+        st.session_state.pop("current_user", None)
+        st.session_state.pop("working_results", None)
+        st.session_state.pop("active_key", None)
+        st.rerun()
+
+    st.divider()
 
     uploaded = st.file_uploader(
         "1. Wgraj plik Excel (.xlsx)",
@@ -930,7 +972,6 @@ with tab_manual:
         else [r for r in working_results if r["status"] != "Dokładne"]
     )
 
-    # Numery paczek już zablokowane przez inne wiersze (np. Dokładne lub spoza aktualnego widoku)
     candidate_rows = {r["row"] for r in candidates}
     locked_parcels = {
         r["parcel"]
@@ -1009,7 +1050,6 @@ with tab_manual:
                     if row_num in manual_choices:
                         chosen_item = manual_choices[row_num]
                         if chosen_item:
-                            # Aktualizujemy tylko jeśli faktycznie coś zmieniono lub pozycja była bez dopasowania
                             if r["parcel"] != chosen_item["parcel"] or r["status"] == "Brak dopasowania":
                                 r["parcel"] = chosen_item["parcel"]
                                 r["target_desc"] = chosen_item["desc"]
@@ -1127,6 +1167,7 @@ with tab_history:
         hist_table = [
             {
                 "Data i czas": h.get("timestamp", ""),
+                "Użytkownik": h.get("user", ""),
                 "Plik": h.get("file_name", ""),
                 "Arkusze": f"{h.get('sheet_inpost', '')} → {h.get('sheet_system', '')}",
                 "Dopasowane": f"{h.get('matched', 0)} / {h.get('total', 0)}",
