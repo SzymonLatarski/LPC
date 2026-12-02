@@ -172,18 +172,54 @@ def extract_codes(value) -> collections.Counter:
 
 
 def normalize_phrases(text_lower: str) -> str:
-    """Ujednolica typowe warianty zapisu (np. '3 w 1' -> '3w1')."""
-    return re.sub(r"\b(\d+)\s*w\s*(\d+)\b", r"\1w\2", text_lower)
+    """Normalizuje zapis niezależnie od przecinków, myślników i łamania wiersza."""
+    text_lower = clean_text(text_lower).lower().replace("–", "-").replace("—", "-")
+    text_lower = re.sub(r"\b(\d+)\s*w\s*(\d+)\b", r"\1w\2", text_lower)
+    # Nawiasy i interpunkcja nie niosą informacji o produkcie.
+    text_lower = re.sub(r"[\(\)\[\]{}:,;|/\\]+", " ", text_lower)
+    text_lower = re.sub(r"[-_]+", " ", text_lower)
+    return re.sub(r"\s+", " ", text_lower).strip()
+
+
+# Słowa pochodzące z opisów/statusów eksportu, a nie z nazwy towaru.
+NOISE_NAME_TOKENS = {
+    "empik", "inpost", "klocki", "szt", "sztuk", "opak", "opakowanie", "tom",
+    "pomarańczowy", "pomaranczowy", "żółty", "zolty", "zielony", "czerwony",
+    "dokładne", "dokladne", "nazwy", "nazwa", "produktów", "produktow",
+    "produkt", "zgodność", "zgodnosc", "metoda", "brak", "dopasowania",
+    "procent", "proc", "status", "system", "inpost", "numer", "paczki",
+}
 
 
 def extract_name_tokens(value) -> collections.Counter:
-    """Tokeny nazw produktów; usuwa kody kreskowe i typowe techniczne dopiski."""
-    text = normalize_phrases(clean_text(value).lower())
+    """Tokeny nazwy produktu; ignoruje kody, identyfikatory i metadane raportu."""
+    text = normalize_phrases(value)
+    # ISBN/EAN/GTIN i identyfikatory w nawiasach nie powinny obniżać zgodności nazw.
     text = re.sub(r"(?<!\d)\d{8,14}(?!\d)", " ", text)
     text = re.sub(r"(?<![0-9a-z])(?:\d[\s-]?){9}[\dx](?![0-9a-z])", " ", text)
     tokens = re.findall(r"[a-ząćęłńóśźż]+|\d{2,7}", text)
-    ignored = {"empik", "klocki", "szt", "opak", "tom"}
-    return collections.Counter(t for t in tokens if t not in ignored)
+    return collections.Counter(t for t in tokens if t not in NOISE_NAME_TOKENS)
+
+
+def code_containment(a: collections.Counter, b: collections.Counter) -> tuple[float, int, bool]:
+    """Zgodność kodów odporna na dodatkowy ISBN/produkt w jednej paczce."""
+    if not a or not b:
+        return 0.0, 0, False
+    common = sum((a & b).values())
+    smaller = min(sum(a.values()), sum(b.values()))
+    ratio = common / smaller if smaller else 0.0
+    # Cały krótszy zbiór kodów jest zawarty w dłuższym: dodatkowy kod nie jest konfliktem.
+    contained = common == smaller
+    return ratio, common, contained
+
+
+def strong_name_match(a: collections.Counter, b: collections.Counter) -> bool:
+    """Czy opisy mają wystarczająco dużo wspólnych, charakterystycznych tokenów."""
+    if not a or not b:
+        return False
+    common = sum((a & b).values())
+    shorter = min(sum(a.values()), sum(b.values()))
+    return common >= 2 and common / max(1, shorter) >= 0.60
 
 
 def similarity(a: collections.Counter, b: collections.Counter) -> tuple[float, int]:
@@ -318,7 +354,12 @@ def save_rule(source_description: str, target_description: str) -> None:
 
     src_codes = extract_codes(source_description)
     tgt_codes = extract_codes(target_description)
-    if src_codes and tgt_codes and not (src_codes & tgt_codes):
+    if (
+        src_codes
+        and tgt_codes
+        and not (src_codes & tgt_codes)
+        and not strong_name_match(extract_name_tokens(source_description), extract_name_tokens(target_description))
+    ):
         return
 
     rules = load_rules()
@@ -487,10 +528,12 @@ def run_analysis(
                 }
                 continue
 
-            code_score, code_common = similarity(ca, cb) if (ca and cb) else (0.0, 0)
+            code_score, code_common, codes_contained = code_containment(ca, cb)
             text_score, text_common = similarity(ta, tb) if (ta and tb) else (0.0, 0)
+            names_are_strong = strong_name_match(ta, tb)
 
-            # 2. Oba opisy zawierają kody produktów (EAN-13 / EAN-8 / ISBN-13 / ISBN-10)
+            # Kody są dowodem nadrzędnym, ale dodatkowy ISBN w jednej paczce
+            # nie może zablokować dopasowania całej paczki.
             if ca and cb:
                 total_diff = abs(sum(ca.values()) - sum(cb.values()))
                 if ca == cb:
@@ -498,28 +541,40 @@ def run_analysis(
                     common = code_common
                     exact = True
                     method = "kody produktów (100%)"
-                else:
+                elif codes_contained:
+                    # Np. 5 wspólnych ISBN + 1 dodatkowy ISBN w pliku System.
+                    score = min(0.98, 0.90 + 0.08 * code_score)
+                    common = code_common
                     exact = False
-                    if code_score > 0:
-                        blended = max(code_score, 0.75 * code_score + 0.25 * text_score)
-                        score = min(0.95, blended)
-                        common = code_common
-                        method = "kody produktów (częściowe)"
-                    else:
-                        score = min(0.65, text_score * 0.65)
-                        common = text_common
-                        method = "konflikt kodów"
-            # 3. Brak kodów w którymś z opisów -> dopasowanie po nazwach (bez fałszywego 100%)
+                    method = "kody produktów (dodatkowy kod)"
+                elif code_common > 0:
+                    score = min(0.95, max(code_score, 0.75 * code_score + 0.25 * text_score))
+                    common = code_common
+                    exact = False
+                    method = "kody produktów (częściowe)"
+                elif names_are_strong:
+                    # Różne EAN-y/identyfikatory mogą opisywać ten sam produkt
+                    # (np. numer katalogowy LEGO vs EAN sklepu).
+                    score = min(MAX_NAME_ONLY_SCORE, max(text_score, 0.85))
+                    common = text_common
+                    exact = False
+                    method = "nazwy produktów (różne kody)"
+                else:
+                    score = min(0.65, text_score * 0.65)
+                    common = text_common
+                    exact = False
+                    method = "konflikt kodów"
             else:
-                exact = False
                 total_diff = abs(sum(ta.values()) - sum(tb.values()))
                 if text_score > 0 and sum(ta.values()) >= 2 and sum(tb.values()) >= 2:
                     score = min(MAX_NAME_ONLY_SCORE, text_score * MAX_NAME_ONLY_SCORE)
                     common = text_common
+                    exact = False
                     method = "nazwy produktów"
                 else:
                     score = 0.0
                     common = 0
+                    exact = False
                     method = "brak"
 
             # Lekka premia za większą liczbę wspólnych elementów w macierzy węgierskiej,
