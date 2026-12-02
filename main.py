@@ -21,6 +21,7 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+
 # ==================== LOGOWANIE UŻYTKOWNIKÓW ====================
 def require_login() -> None:
     if st.session_state.get("authenticated"):
@@ -347,7 +348,13 @@ def load_history() -> list[dict]:
     return _read_json_list(HISTORY_PATH)
 
 
-def append_history_entry(file_name: str, sheet1: str, sheet2: str, results: list[dict]) -> None:
+def append_history_entry(
+    file1_name: str,
+    file2_name: str,
+    sheet1: str,
+    sheet2: str,
+    results: list[dict],
+) -> None:
     history = load_history()
     total = len(results)
     counts = collections.Counter(r["status"] for r in results)
@@ -355,7 +362,8 @@ def append_history_entry(file_name: str, sheet1: str, sheet2: str, results: list
     entry = {
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "user": st.session_state.get("current_user", "unknown"),
-        "file_name": file_name,
+        "file_inpost": file1_name,
+        "file_system": file2_name,
         "sheet_inpost": sheet1,
         "sheet_system": sheet2,
         "total": total,
@@ -371,19 +379,23 @@ def append_history_entry(file_name: str, sheet1: str, sheet2: str, results: list
     _write_json_list(HISTORY_PATH, history[:100])
 
 
-# ==================== SILNIK DOPASOWYWANIA ====================
+# ==================== SILNIK DOPASOWYWANIA (2 OSOBNE PLIKI) ====================
 @st.cache_data(show_spinner=False)
 def run_analysis(
-    file_hash: str,
-    file_bytes: bytes,
+    file1_hash: str,
+    file2_hash: str,
+    file1_bytes: bytes,
+    file2_bytes: bytes,
     sheet1_name: str,
     sheet2_name: str,
     rules_snapshot: tuple,
 ):
-    _ = file_hash
-    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
-    ws1 = wb[sheet1_name]
-    ws2 = wb[sheet2_name]
+    _ = (file1_hash, file2_hash)
+    wb1 = openpyxl.load_workbook(io.BytesIO(file1_bytes), data_only=True)
+    wb2 = openpyxl.load_workbook(io.BytesIO(file2_bytes), data_only=True)
+
+    ws1 = wb1[sheet1_name]
+    ws2 = wb2[sheet2_name]
 
     h1 = find_header_row(ws1, ["numer", "opis"]) or 2
     h2 = find_header_row(ws2, ["numer", "zawartość"]) or 2
@@ -423,6 +435,9 @@ def run_analysis(
                 "tokens": extract_name_tokens(clean_desc),
                 "signature": content_signature(clean_desc),
             })
+
+    wb1.close()
+    wb2.close()
 
     saved_pairs = set(rules_snapshot)
     weights = []
@@ -547,7 +562,15 @@ def run_analysis(
 
 
 # ==================== EKSPORT RAPORTÓW ====================
-def append_summary_sheet(wb, sheet1_name: str, sheet2_name: str, results: list[dict], meta: dict):
+def append_summary_sheet(
+    wb,
+    file1_name: str,
+    file2_name: str,
+    sheet1_name: str,
+    sheet2_name: str,
+    results: list[dict],
+    meta: dict,
+):
     report_name = "Raport podsumowujący"
     if report_name in wb.sheetnames:
         del wb[report_name]
@@ -573,10 +596,10 @@ def append_summary_sheet(wb, sheet1_name: str, sheet2_name: str, results: list[d
     ws["A4"].font = SECTION_FONT
 
     summary_rows = [
-        ("Arkusz źródłowy (InPost)", sheet1_name),
-        ("Arkusz docelowy (System)", sheet2_name),
-        ("Pozycje w arkuszu InPost", meta.get("total_inpost", total)),
-        ("Pozycje w arkuszu System", meta.get("total_system", 0)),
+        ("Plik źródłowy (InPost)", f"{file1_name} [{sheet1_name}]"),
+        ("Plik docelowy (System)", f"{file2_name} [{sheet2_name}]"),
+        ("Pozycje w pliku InPost", meta.get("total_inpost", total)),
+        ("Pozycje w pliku System", meta.get("total_system", 0)),
         ("Łącznie dopasowanych paczek", matched),
         ("Skuteczność dopasowania", match_rate),
         ("Status: Dokładne (100% kody)", counts["Dokładne"]),
@@ -689,14 +712,17 @@ def append_summary_sheet(wb, sheet1_name: str, sheet2_name: str, results: list[d
 
 
 def build_excel_output(
-    file_bytes: bytes,
+    file1_bytes: bytes,
+    file1_name: str,
+    file2_name: str,
     sheet1_name: str,
     sheet2_name: str,
     results: list[dict],
     meta: dict,
     include_report_sheet: bool = True,
 ) -> bytes:
-    wb = openpyxl.load_workbook(io.BytesIO(file_bytes))
+    """Buduje wynikowy Excel na bazie Pliku 1 (InPost) z uzupełnioną kolumną etykiet."""
+    wb = openpyxl.load_workbook(io.BytesIO(file1_bytes))
     ws = wb[sheet1_name]
     label_col = meta["label_col"]
 
@@ -737,7 +763,7 @@ def build_excel_output(
     )
 
     if include_report_sheet:
-        append_summary_sheet(wb, sheet1_name, sheet2_name, results, meta)
+        append_summary_sheet(wb, file1_name, file2_name, sheet1_name, sheet2_name, results, meta)
 
     out = io.BytesIO()
     wb.save(out)
@@ -775,6 +801,13 @@ def build_csv_report(results: list[dict]) -> bytes:
     return buf.getvalue().encode("utf-8-sig")
 
 
+def inspect_xlsx(file_bytes: bytes) -> list[str]:
+    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True)
+    names = list(wb.sheetnames)
+    wb.close()
+    return names
+
+
 # ==================== PANEL BOCZNY (SIDEBAR) ====================
 with st.sidebar:
     st.header("📦 ParcelMatcher")
@@ -788,52 +821,67 @@ with st.sidebar:
 
     st.divider()
 
-    uploaded = st.file_uploader(
-        "1. Wgraj plik Excel (.xlsx)",
+    st.subheader("1. Plik bez etykiet (InPost)")
+    uploaded_inpost = st.file_uploader(
+        "Wgraj 1. plik Excel (.xlsx) — 1 arkusz",
         type=["xlsx"],
+        key="uploader_inpost",
         help=f"Maksymalny rozmiar pliku: {MAX_FILE_SIZE_MB} MB",
     )
 
     sheet1 = None
-    sheet2 = None
-    file_bytes = None
-    file_hash = None
+    file1_bytes = None
+    file1_hash = None
 
-    if uploaded:
-        file_bytes = uploaded.getvalue()
-        size_mb = len(file_bytes) / (1024 * 1024)
-        if size_mb > MAX_FILE_SIZE_MB:
-            st.error(f"Plik przekracza limit {MAX_FILE_SIZE_MB} MB ({size_mb:.1f} MB).")
+    if uploaded_inpost:
+        file1_bytes = uploaded_inpost.getvalue()
+        size1_mb = len(file1_bytes) / (1024 * 1024)
+        if size1_mb > MAX_FILE_SIZE_MB:
+            st.error(f"Plik 1 przekracza limit {MAX_FILE_SIZE_MB} MB ({size1_mb:.1f} MB).")
             st.stop()
-
-        file_hash = hashlib.sha256(file_bytes).hexdigest()
-
+        file1_hash = hashlib.sha256(file1_bytes).hexdigest()
         try:
-            wb_preview = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True)
-            sheet_names = wb_preview.sheetnames
-            wb_preview.close()
+            sheets1 = inspect_xlsx(file1_bytes)
         except Exception:
-            st.error("Nie udało się odczytać pliku .xlsx. Sprawdź, czy nie jest uszkodzony.")
+            st.error("Nie udało się odczytać Pliku 1 (.xlsx).")
             st.stop()
 
-        if len(sheet_names) < 2:
-            st.error("Plik musi zawierać co najmniej dwa arkusze.")
+        if len(sheets1) == 1:
+            sheet1 = sheets1[0]
+            st.caption(f"Arkusz: **{sheet1}**")
+        else:
+            sheet1 = st.selectbox("Wybierz arkusz w Pliku 1", sheets1, index=0, key="sel_sheet1")
+
+    st.subheader("2. Plik z numerami (System)")
+    uploaded_system = st.file_uploader(
+        "Wgraj 2. plik Excel (.xlsx) — 1 arkusz",
+        type=["xlsx"],
+        key="uploader_system",
+        help=f"Maksymalny rozmiar pliku: {MAX_FILE_SIZE_MB} MB",
+    )
+
+    sheet2 = None
+    file2_bytes = None
+    file2_hash = None
+
+    if uploaded_system:
+        file2_bytes = uploaded_system.getvalue()
+        size2_mb = len(file2_bytes) / (1024 * 1024)
+        if size2_mb > MAX_FILE_SIZE_MB:
+            st.error(f"Plik 2 przekracza limit {MAX_FILE_SIZE_MB} MB ({size2_mb:.1f} MB).")
+            st.stop()
+        file2_hash = hashlib.sha256(file2_bytes).hexdigest()
+        try:
+            sheets2 = inspect_xlsx(file2_bytes)
+        except Exception:
+            st.error("Nie udało się odczytać Pliku 2 (.xlsx).")
             st.stop()
 
-        st.subheader("2. Konfiguracja arkuszy")
-        default1 = sheet_names.index("Dane od InPost") if "Dane od InPost" in sheet_names else 0
-        default2 = (
-            sheet_names.index("Dane z systemu")
-            if "Dane z systemu" in sheet_names
-            else min(1, len(sheet_names) - 1)
-        )
-
-        sheet1 = st.selectbox("Arkusz bez etykiet (InPost)", sheet_names, index=default1)
-        sheet2 = st.selectbox("Arkusz z numerami (System)", sheet_names, index=default2)
-
-        if sheet1 == sheet2:
-            st.warning("Wybierz dwa różne arkusze.")
-            st.stop()
+        if len(sheets2) == 1:
+            sheet2 = sheets2[0]
+            st.caption(f"Arkusz: **{sheet2}**")
+        else:
+            sheet2 = st.selectbox("Wybierz arkusz w Pliku 2", sheets2, index=0, key="sel_sheet2")
 
     st.divider()
     rules_count = len(load_rules())
@@ -848,10 +896,23 @@ with st.sidebar:
 
 
 # ==================== GŁÓWNY EKRAN ====================
-st.title("📦 ParcelMatcher · Dopasowywanie paczek i raportowanie")
+st.title("📦 ParcelMatcher · Dopasowywanie paczek (2 pliki)")
 
-if not uploaded:
-    st.info("👈 Zacznij od wgrania pliku Excel (`.xlsx`) w panelu po lewej stronie.")
+if not uploaded_inpost or not uploaded_system:
+    st.info("👈 Wgraj **oba pliki Excel (`.xlsx`)** w panelu po lewej stronie, aby rozpocząć.")
+    c_status1, c_status2 = st.columns(2)
+    with c_status1:
+        if uploaded_inpost:
+            st.success(f"✅ Plik 1 (InPost): **{uploaded_inpost.name}**")
+        else:
+            st.warning("⏳ Oczekiwanie na Plik 1 (paczki bez etykiet / InPost)")
+    with c_status2:
+        if uploaded_system:
+            st.success(f"✅ Plik 2 (System): **{uploaded_system.name}**")
+        else:
+            st.warning("⏳ Oczekiwanie na Plik 2 (prawidłowe numery paczek / System)")
+
+    st.divider()
     col_a, col_b, col_c = st.columns(3)
     with col_a:
         st.markdown("#### 1. Pełna obsługa kodów")
@@ -861,18 +922,18 @@ if not uploaded:
         st.write("Algorytm węgierski i blokady w formularzu ręcznym gwarantują brak duplikacji numerów etykiet.")
     with col_c:
         st.markdown("#### 3. Raport i historia")
-        st.write("Generuje plik Excel z arkuszem podsumowującym, raport CSV oraz historię dopasowań.")
+        st.write("Generuje uzupełniony Plik 1 z arkuszem podsumowującym, raport CSV oraz historię dopasowań.")
     st.stop()
 
-current_key = (file_hash, sheet1, sheet2)
+current_key = (file1_hash, file2_hash, sheet1, sheet2)
 
 try:
     rules_snap = get_rules_snapshot()
     results, first, second, meta = run_analysis(
-        file_hash, file_bytes, sheet1, sheet2, rules_snap
+        file1_hash, file2_hash, file1_bytes, file2_bytes, sheet1, sheet2, rules_snap
     )
 except Exception:
-    st.error("Wystąpił błąd podczas analizy arkuszy. Upewnij się, że arkusze mają nagłówki (Numer, Opis / Zawartość).")
+    st.error("Wystąpił błąd podczas analizy plików. Upewnij się, że arkusze mają nagłówki (Numer, Opis / Zawartość).")
     st.stop()
 
 if (
@@ -1020,7 +1081,7 @@ with tab_manual:
                     f"Przypisz paczkę dla wiersza {r['row']}",
                     available_options,
                     index=default_idx,
-                    key=f"manual_{file_hash}_{r['row']}",
+                    key=f"manual_{file1_hash}_{file2_hash}_{r['row']}",
                     label_visibility="collapsed",
                 )
                 manual_choices[r["row"]] = label_to_item.get(selected)
@@ -1076,7 +1137,7 @@ with tab_manual:
 # ==================== ZAKŁADKA 3: RAPORT I EKSPORT ====================
 with tab_export:
     st.subheader("Eksport gotowego raportu")
-    st.write("Wygeneruj plik wynikowy z kompletem przypisań i statystykami skuteczności.")
+    st.write("Wygeneruj uzupełniony Plik 1 z kompletem przypisań i statystykami skuteczności.")
 
     col_opt1, col_opt2 = st.columns(2)
     with col_opt1:
@@ -1093,11 +1154,13 @@ with tab_export:
     col_exp1, col_exp2 = st.columns(2)
 
     with col_exp1:
-        st.markdown("#### 📗 Pełny skoroszyt Excel (.xlsx)")
-        st.caption("Uzupełnia kolumnę etykiet, koloruje statusy, dodaje komentarze i arkusz podsumowujący.")
+        st.markdown("#### 📗 Uzupełniony Plik 1 Excel (.xlsx)")
+        st.caption("Uzupełnia kolumnę etykiet w Pliku 1, koloruje statusy, dodaje komentarze i arkusz podsumowujący.")
         try:
             excel_bytes = build_excel_output(
-                file_bytes,
+                file1_bytes,
+                uploaded_inpost.name,
+                uploaded_system.name,
                 sheet1,
                 sheet2,
                 working_results,
@@ -1107,12 +1170,14 @@ with tab_export:
             if st.download_button(
                 "⬇️ Pobierz gotowy raport Excel (.xlsx)",
                 data=excel_bytes,
-                file_name=f"{Path(uploaded.name).stem}_raport.xlsx",
+                file_name=f"{Path(uploaded_inpost.name).stem}_raport.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary",
                 use_container_width=True,
             ) and log_to_history:
-                append_history_entry(uploaded.name, sheet1, sheet2, working_results)
+                append_history_entry(
+                    uploaded_inpost.name, uploaded_system.name, sheet1, sheet2, working_results
+                )
         except Exception:
             st.error("Nie udało się wygenerować pliku Excel.")
 
@@ -1123,11 +1188,13 @@ with tab_export:
         if st.download_button(
             "⬇️ Pobierz raport CSV (.csv)",
             data=csv_bytes,
-            file_name=f"{Path(uploaded.name).stem}_raport.csv",
+            file_name=f"{Path(uploaded_inpost.name).stem}_raport.csv",
             mime="text/csv",
             use_container_width=True,
         ) and log_to_history:
-            append_history_entry(uploaded.name, sheet1, sheet2, working_results)
+            append_history_entry(
+                uploaded_inpost.name, uploaded_system.name, sheet1, sheet2, working_results
+            )
 
     st.divider()
     st.markdown("#### Podgląd podsumowania raportu")
@@ -1156,7 +1223,9 @@ with tab_history:
     st.write("Zestawienie wygenerowanych raportów i skuteczności parowania z poprzednich sesji.")
 
     if st.button("➕ Zapisz bieżący stan do historii teraz"):
-        append_history_entry(uploaded.name, sheet1, sheet2, working_results)
+        append_history_entry(
+            uploaded_inpost.name, uploaded_system.name, sheet1, sheet2, working_results
+        )
         st.success("Dodano wpis do historii dopasowań.")
         st.rerun()
 
@@ -1168,8 +1237,7 @@ with tab_history:
             {
                 "Data i czas": h.get("timestamp", ""),
                 "Użytkownik": h.get("user", ""),
-                "Plik": h.get("file_name", ""),
-                "Arkusze": f"{h.get('sheet_inpost', '')} → {h.get('sheet_system', '')}",
+                "Pliki": f"{h.get('file_inpost', '')} → {h.get('file_system', '')}",
                 "Dopasowane": f"{h.get('matched', 0)} / {h.get('total', 0)}",
                 "Skuteczność": f"{h.get('rate_pct', 0)}%",
                 "Dokładne": h.get("exact", 0),
@@ -1192,17 +1260,19 @@ with tab_history:
 
 # ==================== ZAKŁADKA 5: REGUŁY I DIAGNOSTYKA ====================
 with tab_diag:
-    st.subheader("Wykryta struktura arkuszy")
+    st.subheader("Wykryta struktura obu plików")
     st.write({
-        "Arkusz InPost": sheet1,
-        "Wiersz nagłówka (InPost)": meta["h1"],
+        "Plik 1 (InPost)": uploaded_inpost.name,
+        "Arkusz Pliku 1": sheet1,
+        "Wiersz nagłówka (Plik 1)": meta["h1"],
         "Kolumna Numer NN": openpyxl.utils.get_column_letter(meta["nn_col"]),
-        "Kolumna Opis (InPost)": openpyxl.utils.get_column_letter(meta["desc1_col"]),
+        "Kolumna Opis (Plik 1)": openpyxl.utils.get_column_letter(meta["desc1_col"]),
         "Kolumna docelowa Etykieta": openpyxl.utils.get_column_letter(meta["label_col"]),
-        "Arkusz System": sheet2,
-        "Wiersz nagłówka (System)": meta["h2"],
+        "Plik 2 (System)": uploaded_system.name,
+        "Arkusz Pliku 2": sheet2,
+        "Wiersz nagłówka (Plik 2)": meta["h2"],
         "Kolumna Numer paczki": openpyxl.utils.get_column_letter(meta["parcel_col"]),
-        "Kolumna Zawartość (System)": openpyxl.utils.get_column_letter(meta["desc2_col"]),
+        "Kolumna Zawartość (Plik 2)": openpyxl.utils.get_column_letter(meta["desc2_col"]),
     })
 
     st.divider()
