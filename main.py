@@ -100,16 +100,29 @@ st.markdown(
         border-radius: 12px;
         box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
     }
+    div[data-testid="stMetric"] * {
+        color: #0f172a !important;
+    }
     .compare-box {
-        background-color: #f8fafc;
-        border-left: 4px solid #2563eb;
+        background-color: #ffffff !important;
+        border: 1px solid #cbd5e1;
+        border-left: 5px solid #2563eb !important;
         padding: 12px 16px;
         border-radius: 8px;
         margin-bottom: 10px;
-        font-size: 0.92rem;
+        font-size: 0.94rem;
+        line-height: 1.45;
+    }
+    .compare-box, .compare-box * {
+        color: #0f172a !important;
     }
     .compare-box.target {
-        border-left-color: #16a34a;
+        background-color: #f0fdf4 !important;
+        border-color: #86efac;
+        border-left: 5px solid #16a34a !important;
+    }
+    .compare-box.target, .compare-box.target * {
+        color: #0f172a !important;
     }
     </style>
     """,
@@ -158,13 +171,18 @@ def extract_codes(value) -> collections.Counter:
     return collections.Counter(found)
 
 
+def normalize_phrases(text_lower: str) -> str:
+    """Ujednolica typowe warianty zapisu (np. '3 w 1' -> '3w1')."""
+    return re.sub(r"\b(\d+)\s*w\s*(\d+)\b", r"\1w\2", text_lower)
+
+
 def extract_name_tokens(value) -> collections.Counter:
     """Tokeny nazw produktów; usuwa kody kreskowe i typowe techniczne dopiski."""
-    text = clean_text(value).lower()
+    text = normalize_phrases(clean_text(value).lower())
     text = re.sub(r"(?<!\d)\d{8,14}(?!\d)", " ", text)
     text = re.sub(r"(?<![0-9a-z])(?:\d[\s-]?){9}[\dx](?![0-9a-z])", " ", text)
     tokens = re.findall(r"[a-ząćęłńóśźż]+|\d{2,7}", text)
-    ignored = {"empik", "klocki", "szt", "opak"}
+    ignored = {"empik", "klocki", "szt", "opak", "tom"}
     return collections.Counter(t for t in tokens if t not in ignored)
 
 
@@ -450,16 +468,19 @@ def run_analysis(
             ta, tb = a["tokens"], b["tokens"]
             codes_conflict = bool(ca and cb and ca != cb)
 
+            # 1. Zapamiętana reguła
             if (
                 (a["signature"], b["signature"]) in saved_pairs
                 and a["signature"]
                 and b["signature"]
                 and not (ca and cb and not (ca & cb))
             ):
-                row_weights.append(1.0)
+                common_cnt = max(1, sum((ca & cb).values()) if (ca and cb) else 1)
+                score = 1.0
+                row_weights.append(min(1.0, score + min(0.05, common_cnt * 0.005)))
                 details[(i, j)] = {
-                    "score": 1.0,
-                    "common": max(1, sum((ca & cb).values()) if (ca and cb) else 1),
+                    "score": score,
+                    "common": common_cnt,
                     "diff": abs(sum(ca.values()) - sum(cb.values())) if (ca and cb) else 0,
                     "exact": not codes_conflict,
                     "method": "zapamiętana reguła",
@@ -469,6 +490,7 @@ def run_analysis(
             code_score, code_common = similarity(ca, cb) if (ca and cb) else (0.0, 0)
             text_score, text_common = similarity(ta, tb) if (ta and tb) else (0.0, 0)
 
+            # 2. Oba opisy zawierają kody produktów (EAN-13 / EAN-8 / ISBN-13 / ISBN-10)
             if ca and cb:
                 total_diff = abs(sum(ca.values()) - sum(cb.values()))
                 if ca == cb:
@@ -479,7 +501,7 @@ def run_analysis(
                 else:
                     exact = False
                     if code_score > 0:
-                        blended = max(code_score, 0.7 * code_score + 0.3 * text_score)
+                        blended = max(code_score, 0.75 * code_score + 0.25 * text_score)
                         score = min(0.95, blended)
                         common = code_common
                         method = "kody produktów (częściowe)"
@@ -487,6 +509,7 @@ def run_analysis(
                         score = min(0.65, text_score * 0.65)
                         common = text_common
                         method = "konflikt kodów"
+            # 3. Brak kodów w którymś z opisów -> dopasowanie po nazwach (bez fałszywego 100%)
             else:
                 exact = False
                 total_diff = abs(sum(ta.values()) - sum(tb.values()))
@@ -499,7 +522,11 @@ def run_analysis(
                     common = 0
                     method = "brak"
 
-            row_weights.append(score)
+            # Lekka premia za większą liczbę wspólnych elementów w macierzy węgierskiej,
+            # aby np. paczka z 6 wspólnymi kodami miała wyższy priorytet niż z 1 kodem.
+            tie_breaker = min(0.04, common * 0.005) if common > 0 else 0.0
+            row_weights.append(min(1.0, score + tie_breaker))
+
             details[(i, j)] = {
                 "score": score,
                 "common": common,
@@ -520,12 +547,18 @@ def run_analysis(
 
         if j is not None and detail.get("common", 0) > 0:
             score = detail["score"]
+            common = detail["common"]
+            diff = detail["diff"]
             if detail["exact"]:
                 status = "Dokładne"
                 parcel = second[j]["parcel"]
                 target_desc = second[j]["desc"]
-            elif detail["diff"] == 1 and score >= ORANGE_THRESHOLD:
+            elif diff == 1 and score >= ORANGE_THRESHOLD:
                 status = "Pomarańczowy"
+                parcel = second[j]["parcel"]
+                target_desc = second[j]["desc"]
+            elif common >= 3 and score >= YELLOW_THRESHOLD:
+                status = "Pomarańczowy" if diff == 1 else "Żółty"
                 parcel = second[j]["parcel"]
                 target_desc = second[j]["desc"]
             elif score >= YELLOW_THRESHOLD:
@@ -1003,6 +1036,7 @@ with tab_results:
             "Numer paczki": r["parcel"] or "Brak dopasowania",
             "Status": r["status"],
             "Zgodność": f"{r['score']:.0%}",
+            "Wspólne": r["common"],
             "Metoda": r["method"],
             "Opis InPost": r["desc"],
             "Opis System": r.get("target_desc", ""),
@@ -1067,13 +1101,13 @@ with tab_manual:
 
                 st.markdown(
                     f'<div class="compare-box"><strong>Wiersz {r["row"]} · NN: {r["nn"]} · Status: {r["status"]}</strong><br>'
-                    f'📦 <em>InPost:</em> {r["desc"]}</div>',
+                    f'📦 <span>InPost:</span> {r["desc"]}</div>',
                     unsafe_allow_html=True,
                 )
                 if r.get("target_desc"):
                     st.markdown(
                         f'<div class="compare-box target"><strong>Aktualnie przypisano: {r["parcel"]}</strong><br>'
-                        f'✅ <em>System:</em> {r["target_desc"]}</div>',
+                        f'✅ <span>System:</span> {r["target_desc"]}</div>',
                         unsafe_allow_html=True,
                     )
 
